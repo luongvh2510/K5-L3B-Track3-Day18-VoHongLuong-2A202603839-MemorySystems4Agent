@@ -5,7 +5,7 @@
 - Họ và tên: Vo Hong Luong
 - MSSV: 2A202603839
 - Link repo: https://github.com/luongvh2510/K5-L3B-Track3-Day18-VoHongLuong-2A202603839-MemorySystems4Agent
-- Commit code đã chạy: [điền hash commit cuối sau khi hoàn thành CP1–CP5]
+- Commit code đã chạy: `0b34e51` (CP1–CP5 hoàn chỉnh; log trong `lab/results/` được tạo trên commit này)
 - Môi trường: Python 3.11.18, Ubuntu 26.04.1 LTS (WSL2 trên Windows 11), venv `.venv` ở root repo.
 - Cài đặt và chạy (từ root repo, trong WSL):
 
@@ -93,7 +93,7 @@ Sau khi đưa toàn bộ 101 lượt Standard qua extractor, hồ sơ có `name=
 
 Thử nghiệm khám phá trên stress thread (16 lượt user, mỗi lượt kèm một câu trả lời ngắn, ngưỡng mặc định 600 / keep 4): **8 lần compact**, summary cuối còn **159 token**, trong khi tổng lượt user là **2322 token**. Summary vẫn giữ tên, nơi ở mới (Đà Nẵng), nghề và style. Đây là số đo bằng script thử nghiệm, chưa phải log benchmark chính thức của CP4.
 
-**Bằng chứng CP1.** `python lab/tools/test_lab.py lab/tests/autograder -m cp1 -q` cho kết quả `11 passed`. `python lab/tools/check_frozen.py` cho kết quả `FROZEN OK: 39/39 protected files match.` Log đầy đủ sẽ lưu ở `lab/results/pytest-core.txt` khi hoàn thành các checkpoint.
+**Bằng chứng CP1.** `python lab/tools/test_lab.py lab/tests/autograder -m cp1 -q` cho kết quả `11 passed`. `python lab/tools/check_frozen.py` cho kết quả `FROZEN OK: 39/39 protected files match.` Log đầy đủ của toàn bộ autograder nằm ở `lab/results/pytest-core.txt`.
 
 ### CP2 — Baseline (`lab/src/agent_baseline.py`)
 
@@ -153,7 +153,7 @@ Agent không giữ fact nào trên RAM. Mỗi lần trả lời, agent đọc l�
 **Kiểm tra.**
 
 - `python lab/tools/test_lab.py lab/tests/autograder -m "cp1 or cp2 or cp3" -q` → `19 passed`. Các test này gồm đọc lại sau khi tạo instance mới, correction/nhiễu, tách user, prompt có tính profile, đếm token, và compact giảm prompt load so với Baseline trên thread 36 lượt.
-- Thử nghiệm khám phá theo giao thức CP4: nạp từng conversation vào một training thread, rồi hỏi mỗi câu recall ở một thread mới. Kết quả **17/17 câu recall** của hai dataset chứa đủ chuỗi kỳ vọng. Ví dụ stress: `- Tên: DũngCT Stress / - Nơi ở hiện tại: Đà Nẵng / - Nghề nghiệp hiện tại: MLOps engineer / - Style …: … 3 bullet …`. Training thread stress compact 12 lần. Đây là script thử, số liệu chính thức sẽ lấy từ `benchmark.py` ở CP4.
+- Thử nghiệm khám phá theo giao thức CP4: nạp từng conversation vào một training thread, rồi hỏi mỗi câu recall ở một thread mới. Kết quả **17/17 câu recall** của hai dataset chứa đủ chuỗi kỳ vọng. Ví dụ stress: `- Tên: DũngCT Stress / - Nơi ở hiện tại: Đà Nẵng / - Nghề nghiệp hiện tại: MLOps engineer / - Style …: … 3 bullet …`. Training thread stress compact 12 lần. Đây là script thử. `benchmark.py` ở CP4 xác nhận cùng kết quả: recall 1.000 ở cả hai suite, 12 compactions ở Stress.
 
 **Giới hạn.**
 
@@ -225,9 +225,50 @@ Lệnh: `python lab/src/benchmark.py`, cấu hình mặc định `compact_thresh
 
 ## Phân tích và test CP5
 
-[Giải thích recall qua instance mới; tại sao Advanced có thể tốn token hơn ở hội thoại ngắn; compact thay đổi prompt load thế nào ở thread dài; memory growth, fact sai, summary mất thông tin và giới hạn so khớp chuỗi.]
+### Phân tích
 
-[Mô tả bốn test cá nhân và ca ngoài dataset; dẫn log core/student.]
+- **Recall qua instance mới.** Advanced không giữ fact trong RAM: `_offline_response` đọc `User.md` từ đĩa ở mỗi lượt. Một `AdvancedAgent` mới, cùng `state_dir`, hỏi ở thread chưa từng dùng, vẫn trả lời đúng tên, nơi ở và nghề. Test `test_cross_session_recall` và autograder `test_advanced_recalls_after_instance_restart` kiểm tra đúng điều này. Baseline cũng nhận `user_id` nhưng chỉ tra lịch sử theo `thread_id`, nên ở thread mới nó trả lời "chưa có thông tin".
+- **Vì sao Advanced tốn token hơn ở hội thoại ngắn.** Ở suite Standard, prompt của Advanced là 24870, gấp khoảng 2 lần Baseline (12463). Hội thoại ngắn chưa chạm ngưỡng compact, nên Advanced gửi lịch sử y như Baseline và cộng thêm `User.md` ở mọi lượt. Persistent memory là chi phí cố định cho mỗi lượt, đổi lấy recall chéo phiên (0 → 1.0).
+- **Compact thay đổi prompt load ở thread dài.** Ở suite Stress, prompt của Advanced là 9034, ít hơn Baseline (22108) khoảng 59%, với 12 lần compact. Prompt mỗi lượt của Advanced bị chặn bởi hồ sơ + summary (≤ ½ ngưỡng) + `keep_messages` tin gần nhất. Prompt mỗi lượt của Baseline tăng theo độ dài thread. Trong test cá nhân với thread 26 lượt, prompt lượt cuối của Advanced nhỏ hơn ⅓ của Baseline.
+- **Memory growth.** Hồ sơ tăng 607 byte sau 101 lượt (Standard) và 407 byte (Stress). Hồ sơ chỉ ghi khi fact đổi, số field cố định, mỗi danh sách tối đa 8 mục. Hồ sơ đi kèm mọi lượt, nên tăng trưởng của file kéo theo tăng prompt. Nếu không có giới hạn, hồ sơ sẽ thành nguồn tốn token chính.
+- **Fact sai.** Nếu extractor trích sai, fact sai được lưu **bền vững** và lặp lại ở mọi phiên sau, cho tới khi có correction. Baseline không có rủi ro này. Bốn lỗi extractor tìm được ở CP1 (ví dụ `profession=sinh viên học được`) đều thuộc loại này.
+- **Summary mất thông tin.** Summary chỉ giữ fact (theo `PROFILE_FIELDS`) và gist câu đầu (~80 ký tự) của tối đa 6 tin. Chi tiết giữa đoạn, như các con số Mach 1.1 hay xác suất El Niño 80% của stress test, bị mất sau compact. Agent offline cũng không trả lời câu hỏi về nội dung đó.
+- **Giới hạn so khớp chuỗi.** Recall chỉ kiểm tra chuỗi kỳ vọng **có mặt**. Câu "không phải Huế" vẫn khớp "Huế", và câu liệt kê cả giá trị cũ lẫn mới vẫn đạt 1.0. Vì vậy các test correction kiểm tra thêm danh sách giá trị **không được** xuất hiện.
+
+### Test cá nhân (`lab/tests/student/test_agents.py`)
+
+`make_config(tmp_path)` dùng `load_config` rồi `dataclasses.replace`: `state_dir` đặt trong `tmp_path`, `compact_threshold_tokens=80`, `compact_keep_messages=2`, để compact kích hoạt nhanh. Mọi ca dùng tên, địa danh và nghề **ngoài dataset**: Trần Minh Khoa, Cần Thơ → Hải Phòng, Đà Lạt (đi công tác), data engineer, product designer (đùa), Thu Mai / Vũng Tàu, Phạm Gia Huy.
+
+| Test | Kiểm tra |
+|---|---|
+| `test_user_markdown_read_write_edit` | Đọc user chưa có file trả `""` và size 0. Ghi rồi đọc lại đúng nội dung, size bằng số byte UTF-8. `edit_text` thay **đúng một** lần xuất hiện, và trả `False` khi không tìm thấy (file không đổi). `upsert_facts` ghi đè nơi ở cũ và file không còn chứa "Cần Thơ". Ghi lại cùng fact thì không ghi đĩa. `a/b` và `a_b` dùng hai file khác nhau. `../../etc/passwd`, `..`, `C:\Windows`, `Lương` đều nằm trong root. Instance store mới đọc lại được. |
+| `test_compact_trigger` | Thread ngắn: 0 compaction, summary rỗng. Thread 13 tin dài: ≥ 2 compaction, `context()["compactions"]` khớp counter, 2 tin cuối giữ **nguyên văn**, summary ngắn hơn phần bị thay. Tên và nơi ở ở **lượt 1** vẫn còn sau nhiều lần compact. Thread khác không bị ảnh hưởng. Thread chưa có lượt nào trả trạng thái rỗng. |
+| `test_cross_session_recall` | Sau correction Cần Thơ → Hải Phòng, nhiễu "Đà Lạt chỉ là nơi đi công tác", câu đùa product designer và một câu hỏi "có sống ở Cần Thơ không?": instance **mới**, thread **mới** trả lời đủ tên, Hải Phòng, data engineer, và **không** chứa Cần Thơ, Đà Lạt, product designer hay dữ liệu của user khác. User thứ hai (Thu Mai) không lẫn với user đầu. Baseline nhớ trong cùng thread nhưng quên ở thread mới, size hồ sơ bằng 0. |
+| `test_compact_reduces_prompt_load_on_long_thread` | Thread 26 lượt dài: Advanced có compaction > 0, tổng prompt `0 < Advanced < Baseline`, prompt lượt cuối của Advanced `< ⅓` Baseline. `token_usage` vẫn ≥ tổng token input (compact không được "giấu" token). Thread mới vẫn nhớ tên và nơi ở nói ở lượt 1, nghĩa là giảm prompt mà không cắt cụt fact. |
+| `test_extraction_out_of_dataset_cases` *(thêm)* | Câu hỏi có "?" và câu hỏi dạng "… là gì." đều bị bỏ. "Quê tôi ở Huế nhưng … sống ở Sài Gòn" → Sài Gòn. "đến từ Hà Nội" không phải nơi ở. Mệnh đề "Nếu …" bị bỏ. Câu đùa không thành nghề. "không thích Java, … thích Rust và Go" → `Rust; Go`. "Em là giáo viên" → giáo viên. |
+
+**Bằng chứng test bắt được hành vi sai (mutation testing).** Mình chép repo ra thư mục tạm, cài từng lỗi vào bản sao rồi chạy `lab/tests/student`. Repo thật không bị sửa. Cả 8 lỗi đều bị ít nhất một test phát hiện:
+
+| Lỗi cài vào | Test fail |
+|---|---|
+| M1 correction không ghi đè (`setdefault`) | read_write_edit, cross_session_recall |
+| M2 compact không kế thừa fact của summary cũ | compact_trigger |
+| M3 bỏ qua phủ định/nhiễu/điều kiện | extraction_out_of_dataset_cases |
+| M4 compact không bao giờ chạy | compact_trigger, compact_reduces_prompt_load |
+| M5 Baseline dùng chung lịch sử mọi thread | cross_session_recall, compact_reduces_prompt_load |
+| M6 không sanitize user id | read_write_edit |
+| M7 `edit_text` thay mọi lần xuất hiện | read_write_edit |
+| M8 Advanced trả lời không đọc `User.md` | cross_session_recall, compact_reduces_prompt_load |
+
+Với M3, `test_cross_session_recall` vẫn pass: mệnh đề khẳng định cuối ("giờ tôi chuyển ra sống ở Hải Phòng") vẫn thắng nên kết quả trùng hợp đúng. Vì vậy cần thêm test extractor riêng để bắt lỗi này.
+
+**Log chạy thật** (Python 3.11.18, WSL Ubuntu):
+
+- `lab/results/pytest-core.txt`: `27 passed`.
+- `lab/results/pytest-student.txt`: `5 passed`.
+- `lab/results/benchmark.txt`: hai bảng ở mục CP4. Chạy lại sau CP5, `cmp` cho thấy output giống hệt.
+- `python lab/tools/test_lab.py -q`: `52 passed`.
+- `python lab/tools/check_frozen.py`: `FROZEN OK: 39/39 protected files match.`
 
 ### Lỗi tìm được trong CP1 và cách sửa
 
@@ -249,10 +290,27 @@ Kiểm lại: chạy lại script thử trên dataset và các câu ngoài datas
 
 ## Bonus và tự đánh giá
 
-[Nếu không làm bonus, ghi không thực hiện. Nếu có, ghi tính năng, đối chứng, lợi ích/rủi ro và log đã loại secret. Tự chấm C1–C10/100 và B1–B3/10 riêng; nêu phần còn thiếu.]
+**Bonus: không thực hiện.** B1 (confidence threshold), B2 (memory decay) và B3 (live mode) đều chưa làm. `LabConfig.confidence_threshold` có sẵn nhưng code chưa dùng. `_maybe_build_langchain_agent` vẫn để `NotImplementedError` và không bao giờ được gọi, vì hai agent luôn chạy offline.
+
+**Tự đánh giá phần bắt buộc** (căn cứ code, log và báo cáo; người chấm quyết định điểm cuối):
+
+| Mã | Tiêu chí | Tối đa | Tự chấm | Căn cứ / còn thiếu |
+|---|---|---:|---:|---|
+| C1 | Estimator dùng chung | 5 | 5 | `estimate_tokens` dùng cho cả hai agent, compact và benchmark; test `cp1` pass |
+| C2 | CRUD hồ sơ, đường dẫn | 10 | 10 | `UserProfileStore` + slug/hash + `is_relative_to`; test CRUD/isolation/path và test cá nhân |
+| C3 | Compact có tác dụng | 15 | 14 | Giữ recent, summary kế thừa fact, counter theo thread, giảm prompt ở Stress; summary dạng gist làm mất chi tiết giữa đoạn |
+| C4 | Baseline và counter | 10 | 10 | Test `cp2`; không tạo `User.md` |
+| C5 | Persistent recall | 15 | 15 | Đọc lại sau instance mới; prompt = profile + summary + recent |
+| C6 | Correction, nhiễu, tách user | 10 | 9 | Test correction/isolation và test ngoài dataset; extractor là heuristic theo danh sách địa danh/chức danh |
+| C7 | Định nghĩa chỉ số | 10 | 10 | Recall 0/0.5/1, quality 0–5 có công thức, đủ 6 cột, ghi phạm vi phép đo |
+| C8 | Giao thức benchmark | 10 | 10 | Test spy pass; state tạm cho từng agent/suite; hai lần chạy giống hệt |
+| C9 | Test cá nhân | 5 | 5 | 4 test + 1 test thêm, có mutation testing 8/8 |
+| C10 | Báo cáo và bằng chứng | 10 | 9 | Đủ các mục và log; số liệu thử nghiệm khám phá (script tạm) không có log riêng trong `lab/results/` |
+| | **Tổng bắt buộc** | **100** | **97** | |
+| | **Bonus** | **10** | **0** | Không thực hiện |
 
 ## AI, tài liệu tham khảo và khó khăn
 
-- **Công cụ AI:** Claude Code (Anthropic) hỗ trợ đọc đề, phân tích yêu cầu autograder, gợi ý và viết code CP1 trong `memory_store.py`, chạy test/script thử trên dataset và soạn nháp báo cáo. Em đã đọc lại code, chạy test trong môi trường WSL của mình và tự kiểm tra từng quy tắc trích fact trên các câu của dataset và các câu ngoài dataset.
+- **Công cụ AI:** Claude Code (Anthropic) hỗ trợ đọc đề, phân tích yêu cầu autograder, gợi ý và viết code CP1–CP5 (`memory_store.py`, `agent_baseline.py`, `agent_advanced.py`, `benchmark.py`, `test_agents.py`), chạy test, benchmark, script thử trên dataset và mutation testing, và soạn nháp báo cáo. Em đã đọc lại code, chạy toàn bộ test và benchmark trong môi trường WSL của mình, tự kiểm tra từng quy tắc trích fact trên câu của dataset và câu ngoài dataset, và đối chiếu số liệu trong báo cáo với log trong `lab/results/`.
 - **Tài liệu:** `docs/contracts.md`, `docs/CHECKPOINTS.md`, `docs/RUBRIC.md`, helper `lab/src/vi_text.py`.
 - **Khó khăn:** phân biệt fact hiện tại với correction, câu đùa và nơi đi họp bằng heuristic mà không viết rule khớp đúng câu chữ của dataset; giữ summary ngắn mà không mất fact ở đầu thread khi compact nhiều lần.
