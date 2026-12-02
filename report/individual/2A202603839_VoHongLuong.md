@@ -5,7 +5,7 @@
 - Họ và tên: Vo Hong Luong
 - MSSV: 2A202603839
 - Link repo: https://github.com/luongvh2510/K5-L3B-Track3-Day18-VoHongLuong-2A202603839-MemorySystems4Agent
-- Commit code đã chạy: `0b34e51` (CP1–CP5 hoàn chỉnh; log trong `lab/results/` được tạo trên commit này)
+- Commit code đã chạy: `f900035` (CP1–CP5 và bonus B1–B3; mọi log trong `lab/results/` được tạo từ code của commit này)
 - Môi trường: Python 3.11.18, Ubuntu 26.04.1 LTS (WSL2 trên Windows 11), venv `.venv` ở root repo.
 - Cài đặt và chạy (từ root repo, trong WSL). Toàn bộ chạy offline, không cần API key. Có thể copy cả khối để chạy một mạch:
 
