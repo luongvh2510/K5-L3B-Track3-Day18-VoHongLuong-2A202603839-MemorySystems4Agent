@@ -272,6 +272,12 @@ def _is_question(sentence: str) -> bool:
     return text.endswith("?") or bool(_QUESTION_END.search(text))
 
 
+def is_question(text: str) -> bool:
+    """True nếu bất kỳ câu nào trong `text` là câu hỏi (dùng chung cho hai agent)."""
+
+    return any(_is_question(sentence) for sentence in split_sentences(text))
+
+
 def _clauses(sentence: str) -> list[str]:
     return [part.strip() for part in _CLAUSE_SPLIT.split(sentence) if part and part.strip()]
 

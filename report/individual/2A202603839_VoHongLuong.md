@@ -95,9 +95,37 @@ Thử nghiệm khám phá trên stress thread (16 lượt user, mỗi lượt k�
 
 **Bằng chứng CP1.** `python lab/tools/test_lab.py lab/tests/autograder -m cp1 -q` cho kết quả `11 passed`. `python lab/tools/check_frozen.py` cho kết quả `FROZEN OK: 39/39 protected files match.` Log đầy đủ sẽ lưu ở `lab/results/pytest-core.txt` khi hoàn thành các checkpoint.
 
-### CP2 — Baseline
+### CP2 — Baseline (`lab/src/agent_baseline.py`)
 
-[Điền sau khi hoàn thành `agent_baseline.py`.]
+**Tách thread.** `BaselineAgent.sessions` là dict `thread_id → SessionState(messages, token_usage, prompt_tokens_processed)`. `reply(user_id, thread_id, message)` chỉ tra lịch sử theo `thread_id`. `user_id` không được dùng để tìm lịch sử, nên cùng một user mở thread mới thì Baseline bắt đầu trống. Baseline không tạo `UserProfileStore` và không ghi `User.md`. `memory_file_size` luôn trả 0, `compaction_count` luôn trả 0.
+
+**Một lượt offline (`_reply_offline`).**
+
+1. Append message user vào session.
+2. Đo prompt của lượt: `Σ estimate_tokens(m)` trên **toàn bộ** lịch sử thread, gồm cả message user hiện tại đúng một lần. Offline không có system prompt.
+3. "Hiểu" lịch sử: chạy `extract_profile_updates` của CP1 trên các message user **trong chính thread này** rồi gộp bằng `merge_profile_facts`.
+4. Sinh response bằng `compose_offline_reply`, sau đó append response vào session.
+5. Cập nhật counter: `token_usage += estimate_tokens(user) + estimate_tokens(response)` và `prompt_tokens_processed += prompt của lượt`.
+
+Thread chưa có lượt nào trả 0 cho cả hai counter.
+
+**Trả lời offline dùng chung với Advanced (`compose_offline_reply`, `requested_fields`).** Hàm này deterministic, dựa trên từ khóa trong câu hỏi:
+
+- Một message được coi là yêu cầu khi nó là câu hỏi (`is_question`) hoặc chứa "nhắc lại / nhớ lại / tóm tắt / cho mình biết". Khi đó hàm tìm field được hỏi theo từ khóa: "tên" → name, "ở đâu / nơi ở / sống / còn ở" → location, "nghề / làm gì" → profession, "style / kiểu trả lời" → response_style, "đồ uống" → drink, "món ăn" → food, "nuôi" → pet, "quan tâm" → interests. "Là ai" kéo theo tên, nghề và mối quan tâm.
+- Câu trả lời liệt kê mỗi field một bullet, **chỉ dùng giá trị hiện tại** và không lặp lại câu hỏi. Ví dụ hỏi "Nếu ai đó nhắc Huế, Hà Nội hay product manager, …" thì câu trả lời không chứa lại Huế, Hà Nội hay product manager.
+- Field chưa biết được trả lời "chưa có thông tin trong cuộc trò chuyện này". Câu khẳng định được xác nhận ngắn kèm các fact vừa trích được.
+
+Lý do dùng chung extractor và composer cho cả hai agent: benchmark khi đó chỉ đo khác biệt về **kiến trúc memory** (lịch sử thread so với `User.md` + summary + recent), không lẫn với khác biệt về cách hiểu câu hay cách trả lời.
+
+**Chi phí.** Baseline gửi lại toàn bộ lịch sử ở mọi lượt, nên prompt của lượt thứ *n* xấp xỉ tổng *n* lượt trước, và tổng prompt của thread tăng gần bậc hai theo số lượt. Đây là đối chứng cho compact memory của Advanced.
+
+**Kiểm tra.**
+
+- Cùng thread: "Mình tên là Lan Anh…" rồi hỏi "Mình tên gì và ở đâu?" → `- Tên: Lan Anh / - Nơi ở hiện tại: Huế`.
+- Thread mới cùng user: "Mình tên gì?" → `- Tên: chưa có thông tin trong cuộc trò chuyện này`.
+- `python lab/tools/test_lab.py lab/tests/autograder -m "cp1 or cp2" -q` → `13 passed`.
+
+**Giới hạn.** Nhận field bằng từ khóa nên câu hỏi diễn đạt lạ có thể không khớp field nào, ví dụ "bạn còn nhớ thức ăn mình mê nhất không?" dùng "thức ăn" thay vì "món ăn". Baseline trích lại fact trên toàn lịch sử ở mỗi lượt, tốn O(n²) thời gian CPU. Mức này chấp nhận được với dataset nhỏ, và nó không ảnh hưởng tới token ước lượng.
 
 ### CP3 — Advanced
 

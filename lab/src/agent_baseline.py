@@ -1,11 +1,71 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import estimate_tokens
+from memory_store import PROFILE_FIELDS, estimate_tokens, extract_profile_updates, is_question, merge_profile_facts
 from model_provider import build_chat_model
+
+# ---------------------------------------------------------------------------
+# Offline reply composer — dùng chung cho Baseline và Advanced để hai agent chỉ khác nhau
+# ở nguồn memory (lịch sử thread vs User.md + summary + recent), không khác cách trả lời.
+# ---------------------------------------------------------------------------
+
+# Field mà câu hỏi đang hỏi tới, nhận theo từ khoá trong câu hỏi.
+_FIELD_KEYWORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("name", re.compile(r"(?<!\w)tên(?!\w)|là ai", re.IGNORECASE)),
+    ("location", re.compile(r"ở đâu|nơi ở|(?<!\w)sống(?!\w)|đang ở|còn ở|ở\s+\S+(?:\s+\S+)?\s+không", re.IGNORECASE)),
+    ("profession", re.compile(r"nghề|làm gì|công việc|là ai", re.IGNORECASE)),
+    ("response_style", re.compile(r"style|kiểu trả lời|cách trả lời|trả lời như|phong cách", re.IGNORECASE)),
+    ("interests", re.compile(r"quan tâm|sở thích|là ai", re.IGNORECASE)),
+    ("favorite_drink", re.compile(r"đồ uống|thức uống|uống gì", re.IGNORECASE)),
+    ("favorite_food", re.compile(r"món ăn|(?<!\w)món(?!\w)|ăn gì", re.IGNORECASE)),
+    ("pet", re.compile(r"nuôi|thú cưng", re.IGNORECASE)),
+)
+# Yêu cầu nhắc lại không có dấu "?": "Nhắc lại style trả lời mình thích ..."
+_RECALL_REQUEST = re.compile(r"nhắc lại|nhớ lại|tóm tắt|cho mình biết|kể lại", re.IGNORECASE)
+
+
+def requested_fields(message: str) -> list[str]:
+    """Danh sách field câu hỏi cần, theo thứ tự PROFILE_FIELDS; rỗng nếu không phải câu hỏi/yêu cầu nhắc lại."""
+
+    if not (is_question(message) or _RECALL_REQUEST.search(message)):
+        return []
+    return [key for key, pattern in _FIELD_KEYWORDS if pattern.search(message)]
+
+
+def compose_offline_reply(facts: dict[str, str], message: str, scope: str) -> str:
+    """Câu trả lời deterministic từ `facts`.
+
+    - Câu hỏi/yêu cầu nhắc lại: liệt kê đúng field được hỏi, mỗi field một bullet, chỉ dùng
+      giá trị hiện tại (không lặp lại câu hỏi để tránh đưa giá trị cũ/nhiễu vào câu trả lời).
+    - Câu khẳng định: xác nhận ngắn các fact vừa học được trong lượt này.
+    `scope` mô tả nguồn memory, ví dụ "trong cuộc trò chuyện này" hoặc "trong hồ sơ".
+    """
+
+    fields = requested_fields(message)
+    if fields:
+        lines = []
+        for key in fields:
+            label = PROFILE_FIELDS[key]
+            value = facts.get(key)
+            lines.append(f"- {label}: {value}" if value else f"- {label}: chưa có thông tin {scope}")
+        return "\n".join(lines)
+    if is_question(message):
+        return f"Mình chưa tìm thấy thông tin phù hợp {scope}."
+
+    learned = extract_profile_updates(message)
+    if learned:
+        noted = "; ".join(f"{PROFILE_FIELDS.get(k, k)} = {v}" for k, v in learned.items())
+        return f"Đã ghi nhận {scope}: {noted}."
+    return "Đã ghi nhận."
+
+
+# ---------------------------------------------------------------------------
+# Baseline agent
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -16,12 +76,12 @@ class SessionState:
 
 
 class BaselineAgent:
-    """TODO CP2: implement Agent A.
+    """Agent A: chỉ có within-session memory.
 
-    Requirements:
-    - Within-session memory only
-    - No persistent `User.md`
-    - Should forget long-term facts across new threads
+    - Mỗi `thread_id` có lịch sử riêng; thread mới bắt đầu trống, kể cả cùng user.
+    - Không ghi `User.md`; memory growth luôn 0.
+    - Mỗi lượt đưa TOÀN BỘ lịch sử thread vào prompt, nên prompt load tăng tuyến tính theo
+      độ dài thread (đây là đối chứng cho compact memory của Advanced).
     """
 
     def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
@@ -29,32 +89,24 @@ class BaselineAgent:
         self.force_offline = force_offline
         self.sessions: dict[str, SessionState] = {}
 
-        # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
-        # if not force_offline and self.config.live_mode:
-        #     self.langchain_agent = self._maybe_build_langchain_agent()
+        # Live mode là bonus, chưa triển khai: agent luôn chạy offline deterministic.
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: return the agent response and token accounting.
+        """Trả về dict có `response` (str) và số token của lượt.
 
-        Pseudocode:
-        - If a live agent exists, call the live path.
-        - Otherwise use a deterministic offline path.
-
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
+        `user_id` không được dùng để tra lịch sử: Baseline không mang fact sang thread khác.
         """
 
-        raise NotImplementedError
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        session = self.sessions.get(thread_id)
+        return session.token_usage if session else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        session = self.sessions.get(thread_id)
+        return session.prompt_tokens_processed if session else 0
 
     def compaction_count(self, thread_id: str) -> int:
         # Baseline has no compact memory.
@@ -65,21 +117,29 @@ class BaselineAgent:
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: implement a simple offline behavior.
+        """Lượt offline: append user -> đo prompt (toàn bộ lịch sử) -> trả lời -> append assistant."""
 
-        Suggested behavior:
-        - Store the new user message in the session
-        - Generate a short deterministic reply
-        - Update token counts
-        - Never remember facts across different thread ids
-        """
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
 
-        raise NotImplementedError
+        # Prompt của lượt = toàn bộ lịch sử thread (gồm message user hiện tại đúng một lần).
+        prompt_tokens = sum(estimate_tokens(m["content"]) for m in session.messages)
+
+        # "Hiểu" lịch sử: trích fact từ các message user trong CHÍNH thread này.
+        facts: dict[str, str] = {}
+        for item in session.messages:
+            if item["role"] == "user":
+                facts = merge_profile_facts(facts, extract_profile_updates(item["content"]))
+        response = compose_offline_reply(facts, message, "trong cuộc trò chuyện này")
+
+        session.messages.append({"role": "assistant", "content": response})
+        turn_tokens = estimate_tokens(message) + estimate_tokens(response)
+        session.token_usage += turn_tokens
+        session.prompt_tokens_processed += prompt_tokens
+        return {"response": response, "mode": "offline", "turn_tokens": turn_tokens, "prompt_tokens": prompt_tokens}
 
     def _maybe_build_langchain_agent(self):
-        """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
-
-        Optionally wire `create_agent` + `InMemorySaver` here.
+        """TUỲ CHỌN (bonus live mode) — chưa triển khai.
 
         Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
         """
