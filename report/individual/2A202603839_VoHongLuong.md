@@ -127,9 +127,40 @@ Lý do dùng chung extractor và composer cho cả hai agent: benchmark khi đó
 
 **Giới hạn.** Nhận field bằng từ khóa nên câu hỏi diễn đạt lạ có thể không khớp field nào, ví dụ "bạn còn nhớ thức ăn mình mê nhất không?" dùng "thức ăn" thay vì "món ăn". Baseline trích lại fact trên toàn lịch sử ở mỗi lượt, tốn O(n²) thời gian CPU. Mức này chấp nhận được với dataset nhỏ, và nó không ảnh hưởng tới token ước lượng.
 
-### CP3 — Advanced
+### CP3 — Advanced (`lab/src/agent_advanced.py`)
 
-[Điền sau khi hoàn thành `agent_advanced.py`: thứ tự trích fact → cập nhật hồ sơ → append → đo prompt → response → counter; tách user/thread.]
+**Ba lớp memory trong agent.** Agent giữ ba thành phần:
+
+- `profile_store`: `UserProfileStore` trỏ tới `<state_dir>/profiles`.
+- `compact_memory`: `CompactMemoryManager`, lấy `threshold_tokens` và `keep_messages` từ `LabConfig`.
+- Hai dict counter theo thread: `thread_tokens` và `thread_prompt_tokens`.
+
+Agent không giữ fact nào trên RAM. Mỗi lần trả lời, agent đọc lại `User.md` từ đĩa, nên một instance mới cũng thấy đúng hồ sơ.
+
+**Một lượt (`_reply_offline`), đúng thứ tự đề yêu cầu.**
+
+1. `extract_profile_updates(message)` trích fact ổn định. Câu hỏi, mệnh đề phủ định và nhiễu bị bỏ (xem CP1).
+2. `profile_store.upsert_facts(user_id, updates)` ghi vào `User.md`. Field đơn được ghi đè, nên correction thay giá trị cũ. File chỉ được ghi khi nội dung đổi.
+3. `compact_memory.append(key, "user", message)`. Bước này có thể kích hoạt compact.
+4. `_estimate_prompt_context_tokens` đo prompt của lượt bằng `estimate_tokens(User.md) + estimate_tokens(summary) + Σ estimate_tokens(recent messages)`. Message user hiện tại nằm trong phần recent nên được tính đúng một lần.
+5. `_offline_response` đọc `profile_store.facts(user_id)` rồi gọi `compose_offline_reply(..., "trong hồ sơ")`. Đây là cùng composer với Baseline.
+6. Append response vào compact memory. Cộng `token_usage += est(user) + est(response)` và `prompt_tokens += prompt của lượt`.
+
+**Tách user và thread.** Compact memory được khóa theo `f"{len(user_id)}:{user_id}|{thread_id}"`. Tiền tố độ dài giúp khóa không mơ hồ kể cả khi id chứa ký tự `|`. Vì vậy hai user dùng trùng tên thread (ví dụ cùng là `"fresh"`) không thấy lịch sử của nhau. Interface công khai `token_usage`, `prompt_token_usage` và `compaction_count` chỉ nhận `thread_id`, nên agent cộng gộp trên mọi user của thread đó, thông qua map `_thread_keys: thread_id → {khóa}`. Hồ sơ tách theo user nhờ `UserProfileStore.path_for` của CP1.
+
+**Vì sao correction không "làm đẹp" recall.** Câu trả lời chỉ in **giá trị hiện tại** của từng field được hỏi. Hồ sơ không có lịch sử giá trị cũ, và câu trả lời không lặp lại câu hỏi. Ví dụ trong test `test_correction_questions_and_noise`, sau 5 lượt (Đà Nẵng → Huế, câu đi họp ở Hà Nội, câu đùa product manager, câu hỏi "có sống ở Đà Nẵng không?"), thread mới trả lời `- Nơi ở hiện tại: Huế / - Nghề nghiệp hiện tại: backend engineer`. Câu trả lời không chứa Đà Nẵng, Hà Nội hay product manager.
+
+**Kiểm tra.**
+
+- `python lab/tools/test_lab.py lab/tests/autograder -m "cp1 or cp2 or cp3" -q` → `19 passed`. Các test này gồm đọc lại sau khi tạo instance mới, correction/nhiễu, tách user, prompt có tính profile, đếm token, và compact giảm prompt load so với Baseline trên thread 36 lượt.
+- Thử nghiệm khám phá theo giao thức CP4: nạp từng conversation vào một training thread, rồi hỏi mỗi câu recall ở một thread mới. Kết quả **17/17 câu recall** của hai dataset chứa đủ chuỗi kỳ vọng. Ví dụ stress: `- Tên: DũngCT Stress / - Nơi ở hiện tại: Đà Nẵng / - Nghề nghiệp hiện tại: MLOps engineer / - Style …: … 3 bullet …`. Training thread stress compact 12 lần. Đây là script thử, số liệu chính thức sẽ lấy từ `benchmark.py` ở CP4.
+
+**Giới hạn.**
+
+- Response deterministic theo mẫu bullet, không phải câu trả lời tự nhiên của LLM.
+- Agent chỉ trả lời được các field trong `PROFILE_FIELDS`. Nội dung của summary (gist các tin tức trong stress test) có tính vào prompt nhưng không được dùng để trả lời câu hỏi ngoài hồ sơ.
+- Field danh sách (style, interests) in ra toàn bộ, tối đa 8 mục. Câu trả lời đúng nhưng dài hơn cần thiết khi người dùng chỉ hỏi "style ngắn gọn".
+- Nếu extractor trích sai một fact, fact sai đó được lưu bền vững và lặp lại ở mọi phiên sau, cho tới khi có correction. Đây là rủi ro của persistent memory mà Baseline không có.
 
 ## Hai bảng benchmark CP4
 
