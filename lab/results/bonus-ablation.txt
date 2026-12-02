@@ -1,0 +1,26 @@
+# Day18 Track3 — Bonus ablation (offline, deterministic)
+default confidence_threshold=0.7; decay: tắt, TTL tính theo lượt user
+
+## Standard benchmark — 10 conversation(s), 101 turns, 14 recall questions
+
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---:|---:|---:|---:|---:|---:|
+| Advanced conf=0.0 | 2732 | 24870 | 1.000 | 5.00 | 607 | 0 |
+| Advanced conf=0.7 (default) | 2732 | 24870 | 1.000 | 5.00 | 607 | 0 |
+| Advanced conf=0.8 | 2723 | 22357 | 0.929 | 4.68 | 510 | 0 |
+| Advanced conf=0.95 | 2786 | 13303 | 0.214 | 1.95 | 50 | 0 |
+| Advanced decay TTL=40 | 2695 | 23545 | 1.000 | 5.00 | 817 | 0 |
+| Advanced decay TTL=10 | 2664 | 21366 | 1.000 | 5.00 | 452 | 0 |
+| Advanced decay TTL=3 | 2659 | 19638 | 0.893 | 4.60 | 332 | 0 |
+
+## Long-context stress benchmark — 1 conversation(s), 16 turns, 3 recall questions
+
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---:|---:|---:|---:|---:|---:|
+| Advanced conf=0.0 | 2748 | 9034 | 1.000 | 5.00 | 407 | 12 |
+| Advanced conf=0.7 (default) | 2748 | 9034 | 1.000 | 5.00 | 407 | 12 |
+| Advanced conf=0.8 | 2748 | 8826 | 1.000 | 5.00 | 332 | 12 |
+| Advanced conf=0.95 | 2710 | 7669 | 0.333 | 2.25 | 57 | 11 |
+| Advanced decay TTL=40 | 2748 | 9034 | 1.000 | 5.00 | 951 | 12 |
+| Advanced decay TTL=10 | 2728 | 8974 | 1.000 | 5.00 | 559 | 12 |
+| Advanced decay TTL=3 | 2712 | 8761 | 1.000 | 5.00 | 559 | 12 |

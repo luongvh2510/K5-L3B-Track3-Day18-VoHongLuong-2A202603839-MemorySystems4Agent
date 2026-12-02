@@ -168,3 +168,7 @@ def test_extraction_out_of_dataset_cases() -> None:
     assert "profession" not in extract_profile_updates("Làm data scientist chỉ là câu đùa của bạn bè thôi.")
     assert extract_profile_updates("Tôi không thích Java, tôi thích Rust và Go.").get("interests") == "Rust; Go"
     assert extract_profile_updates("Em là giáo viên tiếng Anh.").get("profession") == "giáo viên"
+    # Hồi quy cho lỗi đã sửa ở CP1: không dính "sang" vào chức danh, không bắt "sinh viên" khi xa cue.
+    switched = extract_profile_updates("Tôi không còn làm QA nữa, giờ chuyển sang AI engineer.")
+    assert switched.get("profession") == "AI engineer"
+    assert "profession" not in extract_profile_updates("Đây là phần sinh viên học được nhiều nhất.")

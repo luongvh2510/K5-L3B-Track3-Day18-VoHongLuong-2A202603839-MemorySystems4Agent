@@ -6,7 +6,30 @@ from typing import Any
 
 from config import LabConfig, load_config
 from memory_store import PROFILE_FIELDS, estimate_tokens, extract_profile_updates, is_question, merge_profile_facts
-from model_provider import build_chat_model
+from model_provider import build_chat_model, input_tokens_from_usage, message_text
+
+# ---------------------------------------------------------------------------
+# Live mode helpers (bonus B3) — dùng chung cho hai agent. Import LangChain lazy.
+# ---------------------------------------------------------------------------
+
+LIVE_STYLE_RULES = (
+    "Bạn là trợ lý tiếng Việt. Trả lời ngắn gọn, đúng trọng tâm. "
+    "Khi người dùng chỉ kể thông tin, xác nhận ngắn. Khi được hỏi về chính người dùng, "
+    "chỉ dùng thông tin có trong ngữ cảnh; nếu không có, nói rõ là chưa biết, không bịa."
+)
+
+
+def invoke_live(model, system_prompt: str, messages: list[dict[str, str]]) -> tuple[str, int | None]:
+    """Gọi chat model với system prompt + lịch sử; trả về (text, input tokens provider báo nếu có).
+
+    Dùng dạng tuple `(role, content)` mà mọi chat model LangChain chấp nhận, nên module không phải
+    import `langchain_core` (core offline không cần cài bộ live) và test được bằng model giả.
+    """
+
+    payload = [("system", system_prompt)]
+    payload += [("human" if item["role"] == "user" else "ai", item["content"]) for item in messages]
+    result = model.invoke(payload)
+    return message_text(result).strip(), input_tokens_from_usage([result])
 
 # ---------------------------------------------------------------------------
 # Offline reply composer — dùng chung cho Baseline và Advanced để hai agent chỉ khác nhau
@@ -89,8 +112,10 @@ class BaselineAgent:
         self.force_offline = force_offline
         self.sessions: dict[str, SessionState] = {}
 
-        # Live mode là bonus, chưa triển khai: agent luôn chạy offline deterministic.
+        # Live mode (bonus B3) chỉ bật khi không ép offline và config có provider + credentials.
         self.langchain_agent = None
+        if not force_offline and self.config.live_mode:
+            self.langchain_agent = self._maybe_build_langchain_agent()
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """Trả về dict có `response` (str) và số token của lượt.
@@ -98,7 +123,29 @@ class BaselineAgent:
         `user_id` không được dùng để tra lịch sử: Baseline không mang fact sang thread khác.
         """
 
+        if self.langchain_agent is not None:
+            return self._reply_live(thread_id, message)
         return self._reply_offline(thread_id, message)
+
+    def _reply_live(self, thread_id: str, message: str) -> dict[str, Any]:
+        """Live: gửi system prompt + TOÀN BỘ lịch sử thread cho model thật."""
+
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
+        prompt_tokens = estimate_tokens(LIVE_STYLE_RULES) + sum(estimate_tokens(m["content"]) for m in session.messages)
+        response, provider_tokens = invoke_live(self.langchain_agent, LIVE_STYLE_RULES, session.messages)
+
+        session.messages.append({"role": "assistant", "content": response})
+        turn_tokens = estimate_tokens(message) + estimate_tokens(response)
+        session.token_usage += turn_tokens
+        session.prompt_tokens_processed += prompt_tokens
+        return {
+            "response": response,
+            "mode": "live",
+            "turn_tokens": turn_tokens,
+            "prompt_tokens": prompt_tokens,
+            "provider_input_tokens": provider_tokens,
+        }
 
     def token_usage(self, thread_id: str) -> int:
         session = self.sessions.get(thread_id)
@@ -139,9 +186,9 @@ class BaselineAgent:
         return {"response": response, "mode": "offline", "turn_tokens": turn_tokens, "prompt_tokens": prompt_tokens}
 
     def _maybe_build_langchain_agent(self):
-        """TUỲ CHỌN (bonus live mode) — chưa triển khai.
+        """Bonus B3: chat model LangChain cho provider trong config (openai/openrouter/gemini/...).
 
-        Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
+        Baseline giữ lịch sử thread trong `self.sessions` nên chỉ cần model, không cần checkpointer.
         """
 
-        raise NotImplementedError
+        return build_chat_model(self.config.model)

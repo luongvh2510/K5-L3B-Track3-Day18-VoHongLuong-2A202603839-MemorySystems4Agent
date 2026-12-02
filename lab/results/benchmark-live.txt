@@ -1,0 +1,23 @@
+# Day18 Track3 — Live benchmark (model thật, KHÔNG deterministic)
+provider=openrouter, model=openai/gpt-4o-mini, temperature=0.0
+Agent tokens/prompt dùng cùng estimator với offline; 'Provider input tokens' là số provider báo về.
+
+## Standard benchmark — 10 conversation(s), 101 turns, 14 recall questions
+
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (live) | 3517 | 21951 | 0.071 | 1.68 | 0 | 0 |
+| Advanced (live) | 4139 | 38601 | 1.000 | 4.61 | 607 | 1 |
+
+- Baseline (live): 115 lời gọi model, provider input tokens = 29607
+- Advanced (live): 115 lời gọi model, provider input tokens = 50423
+
+## Long-context stress benchmark — 1 conversation(s), 16 turns, 3 recall questions
+
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (live) | 5137 | 40095 | 0.000 | 1.50 | 0 | 0 |
+| Advanced (live) | 4809 | 13926 | 1.000 | 4.83 | 407 | 28 |
+
+- Baseline (live): 19 lời gọi model, provider input tokens = 45331
+- Advanced (live): 19 lời gọi model, provider input tokens = 16540

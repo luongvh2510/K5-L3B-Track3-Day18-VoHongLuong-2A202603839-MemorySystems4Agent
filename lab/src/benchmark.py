@@ -177,15 +177,131 @@ def run_suite(conversations: list[dict[str, Any]], config) -> list[BenchmarkRow]
     return rows
 
 
-def main() -> None:
-    """Chạy hai suite Standard và Long-Context Stress, in bảng so sánh Baseline/Advanced."""
-
-    root = Path(__file__).resolve().parents[2]
-    config = load_config(root)
-    suites = (
+def _suites(root: Path) -> tuple[tuple[str, Path], ...]:
+    return (
         ("Standard benchmark", root / "lab/raw-data/conversations.json"),
         ("Long-context stress benchmark", root / "lab/raw-data/advanced_long_context.json"),
     )
+
+
+def run_advanced_variant(
+    label: str,
+    conversations: list[dict[str, Any]],
+    config,
+    min_confidence: float | None = None,
+    decay_ttl_turns: int | None = None,
+) -> BenchmarkRow:
+    """Một biến thể Advanced (bonus B1/B2) trên state tạm mới; giao thức giống hệt run_suite."""
+
+    with tempfile.TemporaryDirectory(prefix="day18-bonus-") as tmp:
+        state_dir = Path(tmp) / "state"
+        state_dir.mkdir(parents=True)
+        agent = AdvancedAgent(replace(config, state_dir=state_dir), force_offline=True)
+        if min_confidence is not None:
+            agent.min_confidence = min_confidence
+        agent.decay_ttl_turns = decay_ttl_turns
+        return run_agent_benchmark(label, agent, conversations, config)
+
+
+def main_bonus(root: Path, config) -> None:
+    """Bonus B1/B2: so sánh Advanced với các ngưỡng confidence và TTL decay khác nhau."""
+
+    print("# Day18 Track3 — Bonus ablation (offline, deterministic)")
+    print(f"default confidence_threshold={config.confidence_threshold}; decay: tắt, TTL tính theo lượt user")
+    variants = (
+        ("Advanced conf=0.0", 0.0, None),
+        (f"Advanced conf={config.confidence_threshold} (default)", None, None),
+        ("Advanced conf=0.8", 0.8, None),
+        ("Advanced conf=0.95", 0.95, None),
+        ("Advanced decay TTL=40", None, 40),
+        ("Advanced decay TTL=10", None, 10),
+        ("Advanced decay TTL=3", None, 3),
+    )
+    for title, path in _suites(root):
+        conversations = load_conversations(path)
+        rows = [run_advanced_variant(label, conversations, config, conf, ttl) for label, conf, ttl in variants]
+        print()
+        print(f"## {title} — {_suite_stats(conversations)}")
+        print()
+        print(format_rows(rows))
+
+
+class _LiveMeter:
+    """Bọc agent live để cộng input tokens do provider báo (không thay giao thức benchmark)."""
+
+    def __init__(self, agent) -> None:
+        self._agent = agent
+        self.provider_input_tokens = 0
+        self.calls = 0
+
+    def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
+        result = self._agent.reply(user_id, thread_id, message)
+        self.calls += 1
+        self.provider_input_tokens += int(result.get("provider_input_tokens") or 0)
+        return result
+
+    def __getattr__(self, name: str):
+        return getattr(self._agent, name)
+
+
+def main_live(root: Path, config) -> int:
+    """Bonus B3: chạy cùng hai suite với model thật. Không in key; chỉ in provider/model."""
+
+    if not config.live_mode:
+        print(
+            "Live mode chưa bật: cần LLM_PROVIDER + credentials trong .env và LAB_FORCE_OFFLINE khác 1. "
+            "Xem lab/config/env.example."
+        )
+        return 2
+    print("# Day18 Track3 — Live benchmark (model thật, KHÔNG deterministic)")
+    print(f"provider={config.model.provider}, model={config.model.model_name}, temperature={config.model.temperature}")
+    print("Agent tokens/prompt dùng cùng estimator với offline; 'Provider input tokens' là số provider báo về.")
+    for title, path in _suites(root):
+        conversations = load_conversations(path)
+        print()
+        print(f"## {title} — {_suite_stats(conversations)}")
+        print()
+        rows, extra = [], []
+        for name, agent_cls in (("Baseline (live)", BaselineAgent), ("Advanced (live)", AdvancedAgent)):
+            with tempfile.TemporaryDirectory(prefix="day18-live-") as tmp:
+                state_dir = Path(tmp) / "state"
+                state_dir.mkdir(parents=True)
+                meter = _LiveMeter(agent_cls(replace(config, state_dir=state_dir), force_offline=False))
+                rows.append(run_agent_benchmark(name, meter, conversations, config))
+                extra.append(f"{name}: {meter.calls} lời gọi model, provider input tokens = {meter.provider_input_tokens}")
+        print(format_rows(rows))
+        print()
+        for line in extra:
+            print(f"- {line}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Mặc định: hai suite offline. `--bonus`: ablation B1/B2. `--live`: bonus B3 với model thật."""
+
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Day18 memory benchmark")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bonus", action="store_true", help="so sánh confidence threshold / memory decay (offline)")
+    mode.add_argument("--live", action="store_true", help="chạy bằng model thật theo .env (bonus B3)")
+    args = parser.parse_args(argv)
+
+    root = Path(__file__).resolve().parents[2]
+    config = load_config(root)
+    if args.bonus:
+        main_bonus(root, config)
+        return 0
+    if args.live:
+        return main_live(root, config)
+    main_offline(root, config)
+    return 0
+
+
+def main_offline(root: Path, config) -> None:
+    """Chạy hai suite Standard và Long-Context Stress, in bảng so sánh Baseline/Advanced."""
+
+    suites = _suites(root)
 
     print("# Day18 Track3 — Memory benchmark (offline, deterministic)")
     print(
@@ -205,4 +321,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

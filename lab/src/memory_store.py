@@ -88,8 +88,12 @@ def parse_profile(markdown: str) -> dict[str, str]:
     return {key: value.strip() for key, value in _FACT_LINE.findall(markdown or "")}
 
 
-def render_profile(facts: dict[str, str]) -> str:
-    """Ghi hồ sơ thành markdown dễ đọc, field theo thứ tự PROFILE_FIELDS rồi tới field khác."""
+def render_profile(facts: dict[str, str], meta: "DecayMeta | None" = None) -> str:
+    """Ghi hồ sơ thành markdown dễ đọc, field theo thứ tự PROFILE_FIELDS rồi tới field khác.
+
+    Khi bật decay (bonus B2), metadata được ghi dưới dạng HTML comment ở cuối file: không hiện khi
+    render markdown, không bị `parse_profile` đọc nhầm thành fact, và vẫn được tính vào kích thước file.
+    """
 
     ordered = [k for k in PROFILE_FIELDS if k in facts] + sorted(k for k in facts if k not in PROFILE_FIELDS)
     lines = ["# User.md", "", "## Stable facts"]
@@ -97,7 +101,73 @@ def render_profile(facts: dict[str, str]) -> str:
         label = PROFILE_FIELDS.get(key)
         prefix = f"- {key} ({label})" if label else f"- {key}"
         lines.append(f"{prefix}: {facts[key]}")
+    if meta is not None:
+        lines += ["", f"<!-- memory-clock: {meta.clock} -->"]
+        for (key, _), (item, last, hits) in sorted(meta.seen.items()):
+            lines.append(f"<!-- seen {key}|{item} last={last} hits={hits} -->")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Memory decay (bonus B2)
+# ---------------------------------------------------------------------------
+
+_META_CLOCK = re.compile(r"^<!-- memory-clock: (\d+) -->$", re.MULTILINE)
+_META_SEEN = re.compile(r"^<!-- seen (\w+)\|(.+?) last=(\d+) hits=(\d+) -->$", re.MULTILINE)
+
+
+@dataclass
+class DecayMeta:
+    """Đồng hồ logic (số lượt user đã xử lý) + lần cuối/số lần mỗi mục danh sách được nhắc."""
+
+    clock: int = 0
+    # (field, item.casefold()) -> (item, last_seen_clock, hits)
+    seen: dict[tuple[str, str], tuple[str, int, int]] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, markdown: str) -> "DecayMeta":
+        clock = _META_CLOCK.search(markdown or "")
+        seen = {
+            (key, item.casefold()): (item, int(last), int(hits))
+            for key, item, last, hits in _META_SEEN.findall(markdown or "")
+        }
+        return cls(int(clock.group(1)) if clock else 0, seen)
+
+
+def apply_decay(facts: dict[str, str], updates: dict[str, str], meta: DecayMeta, ttl_turns: int) -> dict[str, str]:
+    """Tăng đồng hồ một lượt, ghi nhận mục vừa được nhắc, loại mục danh sách đã quá hạn.
+
+    Mục `item` của interests/response_style bị loại khi `clock - last_seen > ttl_turns * hits`:
+    mục được nhắc nhiều lần sống lâu hơn. Field đơn (tên, nơi ở, nghề, ...) KHÔNG decay — chúng chỉ
+    đổi qua correction, vì quên một fact còn đúng như nơi ở gây hại hơn giữ thêm vài byte.
+    """
+
+    meta.clock += 1
+    for key in LIST_FIELDS:
+        for item in _split_list(updates.get(key, "")):
+            _, _, hits = meta.seen.get((key, item.casefold()), (item, 0, 0))
+            meta.seen[(key, item.casefold())] = (item, meta.clock, hits + 1)
+
+    result = dict(facts)
+    for key in LIST_FIELDS:
+        kept: list[str] = []
+        for item in _split_list(result.get(key, "")):
+            entry = meta.seen.get((key, item.casefold()))
+            if entry is None:  # mục có trước khi bật decay: bắt đầu theo dõi từ bây giờ
+                meta.seen[(key, item.casefold())] = (item, meta.clock, 1)
+                kept.append(item)
+            elif meta.clock - entry[1] <= ttl_turns * entry[2]:
+                kept.append(item)
+            else:
+                del meta.seen[(key, item.casefold())]
+        if kept:
+            result[key] = LIST_SEPARATOR.join(kept)
+        else:
+            result.pop(key, None)
+    # Không giữ metadata của mục đã bị đẩy khỏi danh sách vì giới hạn MAX_LIST_ITEMS.
+    live = {(k, i.casefold()) for k in LIST_FIELDS for i in _split_list(result.get(k, ""))}
+    meta.seen = {k: v for k, v in meta.seen.items() if k in live}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -165,21 +235,45 @@ class UserProfileStore:
         path = self.path_for(user_id)
         return path.stat().st_size if path.exists() else 0
 
+    def prompt_text(self, user_id: str) -> str:
+        """Phần User.md đưa vào prompt: bỏ metadata decay (HTML comment) vì model không cần đọc nó.
+
+        Khi không bật decay, kết quả trùng `read_text`. `file_size` vẫn tính cả metadata.
+        """
+
+        lines = self.read_text(user_id).splitlines(keepends=True)
+        return "".join(line for line in lines if not line.startswith("<!-- ")).rstrip("\n") + (
+            "\n" if lines else ""
+        )
+
     # Helper có cấu trúc, dùng bởi AdvancedAgent.
     def facts(self, user_id: str) -> dict[str, str]:
         return parse_profile(self.read_text(user_id))
 
-    def upsert_facts(self, user_id: str, updates: dict[str, str]) -> bool:
-        """Gộp fact mới vào User.md; chỉ ghi đĩa khi nội dung thực sự đổi. Trả về True nếu đã ghi."""
+    def upsert_facts(self, user_id: str, updates: dict[str, str], decay_ttl_turns: int | None = None) -> bool:
+        """Gộp fact mới vào User.md. Trả về True nếu tập fact thay đổi.
 
-        if not updates:
-            return False
-        current = self.facts(user_id)
-        merged = merge_profile_facts(current, updates)
-        if merged == current and self.read_text(user_id):
-            return False
-        self.write_text(user_id, render_profile(merged))
-        return True
+        - Không decay (mặc định): chỉ ghi đĩa khi nội dung thực sự đổi.
+        - Có decay (bonus B2): mỗi lượt user tăng đồng hồ logic và loại mục danh sách quá hạn,
+          nên được gọi ở mọi lượt kể cả khi `updates` rỗng.
+        """
+
+        text = self.read_text(user_id)
+        current = parse_profile(text)
+        if decay_ttl_turns is None:
+            if not updates:
+                return False
+            merged = merge_profile_facts(current, updates)
+            if merged == current and text:
+                return False
+            self.write_text(user_id, render_profile(merged))
+            return True
+
+        meta = DecayMeta.parse(text)
+        merged = apply_decay(merge_profile_facts(current, updates), updates, meta, decay_ttl_turns)
+        if merged or text:
+            self.write_text(user_id, render_profile(merged, meta))
+        return merged != current
 
 
 # ---------------------------------------------------------------------------
@@ -391,60 +485,113 @@ def _extract_interests(sentence: str) -> list[str]:
     return items
 
 
-def extract_profile_updates(message: str) -> dict[str, str]:
-    """Chuyển câu nói của user thành các fact ổn định theo PROFILE_FIELDS.
+@dataclass(frozen=True)
+class FactCandidate:
+    """Một fact ứng viên kèm độ tin cậy (bonus B1)."""
+
+    key: str
+    value: str
+    confidence: float
+    sentence: str
+
+
+# Confidence gốc theo loại bằng chứng: mẫu tường minh cao, suy luận từ từ khoá thấp hơn.
+BASE_CONFIDENCE = {
+    "name": 0.95,
+    "favorite_drink": 0.9,
+    "favorite_food": 0.9,
+    "pet": 0.9,
+    "profession": 0.85,
+    "response_style": 0.8,
+    "interests": 0.75,
+}
+LOCATION_STRONG_CONFIDENCE = 0.9  # "sống ở", "đang ở", "hiện ở", "chuyển ... ở", "giờ ở"
+LOCATION_WEAK_CONFIDENCE = 0.75  # chỉ có "ở"/"tại"
+HEDGE_FACTOR = 0.5  # câu rào đón/dự định -> nhân confidence
+_HEDGE = re.compile(
+    r"có lẽ|hình như|chắc là|chắc sẽ|không chắc|chưa chắc|dự định|định sẽ|đang định|sắp|sẽ chuyển|có thể sẽ"
+    r"|đang cân nhắc|cân nhắc chuyển|nghe nói|biết đâu|khả năng",
+    re.IGNORECASE,
+)
+_LOCATION_STRONG = re.compile(r"sống|đang ở|hiện ở|hiện tại|chuyển|giờ|bây giờ|nơi ở", re.IGNORECASE)
+
+
+def extract_profile_candidates(message: str) -> list[FactCandidate]:
+    """Trích fact ứng viên theo PROFILE_FIELDS, mỗi fact kèm confidence trong [0, 1].
 
     Quy tắc chính:
     1. Tách câu, bỏ câu hỏi (kết thúc bằng `?` hoặc mẫu hỏi như "là gì", "có ... không").
     2. Tách mệnh đề theo dấu phẩy, "nhưng", "chứ", "mà", "dù". Mệnh đề phủ định ("không còn"),
        điều kiện ("nếu ...") hoặc nhiễu ("chỉ là câu đùa", "đi họp", "lúc đầu", "trước đó")
        không tạo fact. Mệnh đề khẳng định sau cùng thắng, nên "không còn ở A, giờ ở B" -> B.
-    3. Field đơn được ghi đè ở tầng lưu trữ (correction); interests/style được gộp.
+    3. Confidence = BASE theo loại field (nơi ở: mạnh/yếu theo cue), nhân HEDGE_FACTOR nếu câu
+       rào đón hoặc nói về dự định ("có lẽ", "hình như", "sắp", "dự định", "sẽ chuyển").
     """
 
-    facts: dict[str, str] = {}
-    interests: list[str] = []
-    styles: list[str] = []
+    candidates: list[FactCandidate] = []
     for sentence in split_sentences(message):
         if _is_question(sentence):
             continue
+        hedge = HEDGE_FACTOR if _HEDGE.search(sentence) else 1.0
+
+        def add(key: str, value: str, base: float) -> None:
+            candidates.append(FactCandidate(key, value, round(base * hedge, 4), sentence))
 
         name = _extract_name(sentence)
         if name:
-            facts["name"] = name
+            add("name", name, BASE_CONFIDENCE["name"])
 
         location = _extract_location(sentence)
         if location:
-            facts["location"] = location
+            strong = _LOCATION_STRONG.search(sentence)
+            add("location", location, LOCATION_STRONG_CONFIDENCE if strong else LOCATION_WEAK_CONFIDENCE)
 
         profession = _extract_profession(sentence)
         if profession:
-            facts["profession"] = profession
+            add("profession", profession, BASE_CONFIDENCE["profession"])
 
         for pattern, key in ((_DRINK_PATTERN, "favorite_drink"), (_FOOD_PATTERN, "favorite_food")):
             match = pattern.search(sentence)
             if match and not _NEGATION.search(sentence[: match.start()]):
                 value = _clean_value(next(g for g in match.groups() if g))
                 if value:
-                    facts[key] = value
+                    add(key, value, BASE_CONFIDENCE[key])
 
         pet = _PET_PATTERN.search(sentence)
         if pet and not _NEGATION.search(sentence[: pet.start()]):
             species, pet_name = pet.group(1), pet.group(2)
             if species.casefold() not in _BAD_VALUES:
-                facts["pet"] = f"{species} tên {pet_name}" if pet_name else species
+                add("pet", f"{species} tên {pet_name}" if pet_name else species, BASE_CONFIDENCE["pet"])
 
         for item in _extract_interests(sentence):
-            if item.casefold() not in {i.casefold() for i in interests}:
-                interests.append(item)
+            add("interests", item, BASE_CONFIDENCE["interests"])
         for trait in _extract_style(sentence):
-            if trait not in styles:
-                styles.append(trait)
+            add("response_style", trait, BASE_CONFIDENCE["response_style"])
+    return candidates
 
-    if interests:
-        facts["interests"] = LIST_SEPARATOR.join(interests)
-    if styles:
-        facts["response_style"] = LIST_SEPARATOR.join(styles)
+
+def extract_profile_updates(message: str, min_confidence: float = 0.0) -> dict[str, str]:
+    """Chuyển câu nói của user thành các fact ổn định theo PROFILE_FIELDS.
+
+    Chỉ giữ ứng viên có confidence >= `min_confidence` (mặc định 0: giữ mọi fact đã qua lọc
+    câu hỏi/phủ định/nhiễu). Field đơn: ứng viên sau thắng; interests/style: gộp, bỏ trùng.
+    Field đơn được ghi đè ở tầng lưu trữ (correction).
+    """
+
+    facts: dict[str, str] = {}
+    lists: dict[str, list[str]] = {key: [] for key in LIST_FIELDS}
+    for candidate in extract_profile_candidates(message):
+        if candidate.confidence < min_confidence:
+            continue
+        if candidate.key in LIST_FIELDS:
+            items = lists[candidate.key]
+            if candidate.value.casefold() not in {i.casefold() for i in items}:
+                items.append(candidate.value)
+        else:
+            facts[candidate.key] = candidate.value
+    for key in ("interests", "response_style"):
+        if lists[key]:
+            facts[key] = LIST_SEPARATOR.join(lists[key])
     return facts
 
 

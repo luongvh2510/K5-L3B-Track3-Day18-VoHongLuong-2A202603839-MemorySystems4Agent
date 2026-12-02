@@ -1,0 +1,13 @@
+# Mutation check — lab/tests/student/test_agents.py
+| Mutation | Mô tả | Số chỗ sửa | Kết quả | Test fail |
+|---|---|---:|---|---|
+| M1 | correction không ghi đè (setdefault) | 1 | killed | test_cross_session_recall, test_user_markdown_read_write_edit |
+| M2 | compact không kế thừa fact của summary cũ | 1 | killed | test_compact_trigger |
+| M3 | bỏ qua phủ định/nhiễu/điều kiện | 1 | killed | test_extraction_out_of_dataset_cases |
+| M4 | compact không bao giờ chạy | 1 | killed | test_compact_reduces_prompt_load_on_long_thread, test_compact_trigger |
+| M5 | Baseline dùng chung lịch sử mọi thread | 2 | killed | test_compact_reduces_prompt_load_on_long_thread, test_cross_session_recall |
+| M6 | không sanitize user id | 1 | killed | test_user_markdown_read_write_edit |
+| M7 | edit_text thay mọi lần xuất hiện | 1 | killed | test_user_markdown_read_write_edit |
+| M8 | Advanced trả lời không đọc User.md | 1 | killed | test_compact_reduces_prompt_load_on_long_thread, test_cross_session_recall |
+
+Killed 8/8 mutations.
