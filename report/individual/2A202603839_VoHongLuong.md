@@ -164,9 +164,64 @@ Agent không giữ fact nào trên RAM. Mỗi lần trả lời, agent đọc l�
 
 ## Hai bảng benchmark CP4
 
-[Dán bảng Standard và bảng Stress từ log chạy thật, mỗi bảng có Baseline/Advanced và đủ sáu chỉ số. Dẫn tới `lab/results/benchmark.txt`.]
+Lệnh: `python lab/src/benchmark.py`, cấu hình mặc định `compact_threshold_tokens=600`, `compact_keep_messages=4`, offline. Log chạy thật: [`lab/results/benchmark.txt`](../../lab/results/benchmark.txt).
 
-[Ghi công thức quality 0–5, cách chuẩn hóa recall, phạm vi cộng token/prompt/compact và cách bắt đầu suite với state sạch. Đối chiếu hai lần chạy.]
+**Standard benchmark**: 10 conversation, 101 lượt, 14 câu recall.
+
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline | 3029 | 12463 | 0.000 | 1.50 | 0 | 0 |
+| Advanced | 2732 | 24870 | 1.000 | 5.00 | 607 | 0 |
+
+**Long-context stress benchmark**: 1 conversation, 16 lượt, 3 câu recall.
+
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline | 2787 | 22108 | 0.000 | 1.50 | 0 | 0 |
+| Advanced | 2748 | 9034 | 1.000 | 5.00 | 407 | 12 |
+
+### Định nghĩa chỉ số (`lab/src/benchmark.py`)
+
+- **Agent tokens only**: tổng `token_usage(thread)` trên mọi thread của suite (training và recall). Mỗi lượt cộng `estimate_tokens(user) + estimate_tokens(response)`, không cộng lịch sử lặp lại.
+- **Prompt tokens processed**: tổng `prompt_token_usage(thread)` trên mọi thread.
+  - Baseline: mỗi lượt cộng toàn bộ lịch sử thread.
+  - Advanced: mỗi lượt cộng `User.md` + summary + recent messages.
+  - Message user hiện tại được tính đúng một lần. Offline không có system prompt.
+- **Cross-session recall** (`recall_points`): chuẩn hóa NFC + `casefold()` cho cả câu trả lời và chuỗi kỳ vọng. Câu trả lời chứa đủ mọi chuỗi kỳ vọng được 1, chứa một phần được 0.5, không chứa chuỗi nào được 0. `expected` rỗng được 0. Điểm của suite là trung bình trên các câu recall.
+- **Response quality** (`heuristic_quality`), trong khoảng 0–5:
+
+  `Q = 3·coverage + 1·[1 ≤ tokens ≤ 120] + 0.5·[có bullet "- "] + 0.5·[không chứa "chưa có thông tin"/"chưa tìm thấy"]`
+
+  Trong đó `coverage` là tỉ lệ chuỗi kỳ vọng xuất hiện. Câu trả lời rỗng được 0. Đây là heuristic về độ phủ, độ ngắn và cấu trúc, **không phải đánh giá ngữ nghĩa** bằng model. Baseline được 1.50 vì câu trả lời ngắn và không có cấu trúc lỗi, nhưng coverage bằng 0 và câu trả lời có "chưa có thông tin".
+- **Memory growth (bytes)**: tổng `memory_file_size(user)` của các user trong suite, sau trừ trước. Baseline luôn bằng 0.
+- **Compactions**: tổng `compaction_count(thread)` trên mọi thread của suite, gồm cả thread recall.
+
+### Giao thức
+
+- `run_suite` tạo **agent mới và thư mục state tạm mới** (`tempfile.TemporaryDirectory` + `dataclasses.replace(config, state_dir=...)`) cho từng agent của từng suite. Thư mục tự xóa khi xong, nên lần chạy sau bắt đầu sạch.
+- Baseline và Advanced nhận cùng danh sách conversation, theo cùng thứ tự.
+- `run_agent_benchmark` chạy từng conversation:
+  - Nạp `turns` vào thread `<agent>:<idx>-<id>:train`.
+  - **Ngay sau đó** hỏi từng câu recall, mỗi câu một thread mới `<agent>:<idx>-<id>:recall-<k>`.
+  - Hồ sơ không bị xóa giữa các conversation của cùng suite.
+- Agent chỉ nhận chuỗi `question`. `expected_contains` chỉ được hàm chấm dùng.
+- Test spy `test_benchmark_protocol_uses_fresh_recall_and_counts_all_threads` pass: thứ tự gọi đúng, 5 thread khác nhau, cộng đủ token/prompt/compact của mọi thread.
+- **Tính lặp lại**: chạy `benchmark.py` hai lần liên tiếp, `cmp` hai output → giống hệt nhau từng byte.
+
+### Đọc kết quả
+
+- **Recall**: Baseline đạt 0 ở cả hai suite. Đó là đúng thiết kế, vì mỗi câu recall nằm trong thread mới và Baseline không có persistent memory. Advanced đạt 1.0 vì đọc lại `User.md`. Ở suite Stress, Advanced còn trả lời đúng nơi ở mới (Đà Nẵng) và bỏ qua nhiễu Huế, Hà Nội, product manager.
+- **Hội thoại ngắn (Standard): Advanced tốn prompt gấp khoảng 2 lần Baseline** (24870 so với 12463). Mỗi conversation chỉ khoảng 10 lượt ngắn, nên tổng context chưa bao giờ vượt ngưỡng 600 token. Kết quả là compact không lần nào kích hoạt (0 compactions), và Advanced gửi gần như toàn bộ lịch sử giống Baseline, **cộng thêm** `User.md` ở mọi lượt. Khi hồ sơ lớn dần (cuối suite khoảng 600 byte UTF-8, tức khoảng 130 token theo estimator), mỗi lượt tốn thêm chừng đó token. Với hội thoại ngắn, persistent memory là chi phí cố định đổi lấy recall chéo phiên.
+- **Hội thoại dài (Stress): Advanced giảm prompt khoảng 59%** (9034 so với 22108). Các lượt user dài khoảng 150 token, nên thread vượt ngưỡng rất nhanh và compact chạy 12 lần. Prompt của Advanced bị chặn quanh mức hồ sơ + summary (≤ 300 token) + 4 message gần nhất. Prompt của Baseline tăng tuyến tính theo từng lượt, nên tổng tăng gần bậc hai.
+- **Agent tokens only** gần như ngang nhau, vì hai agent nhận cùng input. Baseline nhỉnh hơn ở suite Standard vì câu xác nhận "Đã ghi nhận trong cuộc trò chuyện này: …" dài hơn "Đã ghi nhận trong hồ sơ: …".
+- **Memory growth**: hồ sơ Standard tăng 607 byte sau 101 lượt và chỉ ghi khi fact đổi. Mức tăng bị chặn bởi số field cố định và giới hạn 8 mục cho mỗi danh sách. Đây là chi phí thật: hồ sơ được gửi kèm mọi lượt, nên mỗi byte trong hồ sơ cũng là token ở mọi lượt về sau.
+
+### Phạm vi và giới hạn của phép đo
+
+- Token là ước lượng `ceil(ký tự/4)`, không phải hóa đơn API. Tokenizer thật đếm tiếng Việt có dấu khác, và chưa tính system prompt hay tool schema của live mode.
+- Recall so khớp chuỗi con nên chỉ chứng minh chuỗi đúng **có mặt**, không chứng minh câu trả lời đúng nghĩa. Ví dụ "không phải Huế" vẫn khớp "Huế". Vì vậy test correction của đề kiểm tra thêm các giá trị **không được** xuất hiện.
+- Quality là heuristic tự định nghĩa. Nó thưởng cho định dạng bullet mà composer offline luôn sinh, nên Advanced đạt 5.00 một phần là do cách chấm.
+- Dataset nhỏ, chỉ có một user cho mỗi suite, và được chạy với cùng extractor đã được tinh chỉnh khi đọc dataset này. Kết quả trên hội thoại thật có thể thấp hơn.
 
 ## Phân tích và test CP5
 
