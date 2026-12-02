@@ -1,0 +1,144 @@
+# Báo cáo cá nhân — Day18 Track3: Memory Systems for AI Agent
+
+## Thông tin và cách tái hiện
+
+- Họ và tên: Vo Hong Luong
+- MSSV: 2A202603839
+- Link repo: https://github.com/luongvh2510/K5-L3B-Track3-Day18-VoHongLuong-2A202603839-MemorySystems4Agent
+- Commit code đã chạy: [điền hash commit cuối sau khi hoàn thành CP1–CP5]
+- Môi trường: Python 3.11.18, Ubuntu 26.04.1 LTS (WSL2 trên Windows 11), venv `.venv` ở root repo.
+- Cài đặt và chạy (từ root repo, trong WSL):
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -r lab/config/requirements.txt
+python lab/tools/check_frozen.py
+python lab/tools/test_lab.py lab/tests/autograder -m cp1 -q
+```
+
+## Thiết kế CP1–CP3
+
+### Ba lớp memory
+
+| Lớp | Nơi lưu | Vòng đời | Vai trò |
+|---|---|---|---|
+| Short-term (recent messages) | `CompactMemoryManager.state[thread_id]["messages"]` | Trong một thread, trên RAM | Giữ nguyên văn `keep_messages` tin gần nhất để xử lý follow-up |
+| Compact summary | `CompactMemoryManager.state[thread_id]["summary"]` | Trong một thread, trên RAM | Thay phần lịch sử cũ bằng fact + gist ngắn, giảm prompt load ở thread dài |
+| Persistent profile | `UserProfileStore`, file `<state>/profiles/<user>/User.md` | Bền vững trên đĩa, qua instance/thread mới | Fact ổn định của từng user: tên, nơi ở, nghề, style, sở thích... |
+
+Summary khác persistent memory: summary chỉ sống trong thread và mất khi thread kết thúc, còn `User.md` được đọc lại khi tạo agent mới hoặc mở thread mới.
+
+### CP1 — `lab/src/memory_store.py`
+
+**Estimator (`estimate_tokens`).** Chuẩn hóa NFC và gộp khoảng trắng bằng `normalize_text`, sau đó tính `max(1, ceil(len/4))`. Chuỗi rỗng hoặc chỉ có khoảng trắng trả 0. Cùng một chuỗi luôn cho cùng một số nguyên. Cả Baseline, Advanced, compact và benchmark đều gọi hàm này, nên mọi so sánh token dùng chung một thước đo. Đây chỉ là ước lượng ký tự/4, không phải số token tính tiền của API. Tiếng Việt có dấu thường tốn nhiều token thật hơn mức ước lượng này.
+
+**Hồ sơ `User.md` và bảo vệ đường dẫn (`UserProfileStore`).**
+
+- `path_for`: user id an toàn (khớp `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` và không chứa `__`) được dùng nguyên văn làm tên thư mục. Id khác (`../../outside`, `..\outside`, `C:/outside`, id có dấu như `Lương`) được slugify về ASCII rồi gắn `__<sha256[:12]>` của id gốc. Ví dụ `a/b` thành `a-b__c14cddc033f6`, còn `a_b` giữ nguyên. Vì vậy hai id khác nhau không bao giờ dùng chung file. Sau cùng hàm `resolve()` đường dẫn và kiểm tra `is_relative_to(root)` như một lớp phòng thủ thứ hai.
+- `read_text` trả `""` nếu user chưa có file. `write_text` tạo thư mục và ghi với `newline=""`, để Windows không tự đổi `\n` thành `\r\n` và `file_size` đúng bằng số byte UTF-8.
+- `edit_text` chỉ thay đúng **một** lần xuất hiện (`str.replace(..., 1)`). Hàm trả `False` nếu chuỗi tìm rỗng hoặc không có trong file.
+- Helper cho CP3: `facts()` parse hồ sơ thành dict. `upsert_facts()` gộp fact mới và **chỉ ghi đĩa khi nội dung đổi**, nên memory growth phản ánh fact mới thật sự chứ không phải số lần ghi.
+
+Định dạng hồ sơ là markdown dễ đọc và dễ parse lại:
+
+```markdown
+# User.md
+
+## Stable facts
+- name (Tên): DũngCT
+- location (Nơi ở hiện tại): Huế
+- profession (Nghề nghiệp hiện tại): MLOps engineer
+- response_style (Style trả lời mong muốn): ngắn gọn; 3 bullet; có ví dụ thực chiến
+```
+
+**Trích fact (`extract_profile_updates`).** Hàm tách fact theo `PROFILE_FIELDS` và chạy theo các bước:
+
+1. Tách câu bằng `split_sentences`. **Bỏ câu hỏi**, tức câu kết thúc bằng `?` hoặc bằng mẫu hỏi như "là gì", "ở đâu", "có … không". Ví dụ "Bạn thử nhớ lại xem đồ uống yêu thích của mình là gì." bị bỏ, nên không lưu nhầm đồ uống thành "gì".
+2. Tách câu thành mệnh đề theo `,` `;` `:` và các liên từ "nhưng / chứ / mà / dù / mặc dù / tuy".
+3. Bỏ mệnh đề **phủ định** (không, chẳng, chưa, đừng), **điều kiện** (mở đầu bằng "nếu", "giả sử") và **nhiễu/quá khứ** ("đùa", "chỉ là nơi", "đi họp", "bay ra", "công tác", "lúc đầu", "trước đó", "ví dụ cũ", ...).
+4. Từng field có quy tắc riêng:
+   - *name*: lấy cụm từ viết hoa đứng sau "mình/tôi tên là", "tên mình là", "gọi mình là".
+   - *location*: chỉ nhận địa danh từ `find_known_locations`, cần có cue "ở / sống / tại / chuyển / sang / là" trong khoảng 30 ký tự phía trước. Bỏ địa danh đứng sau "từ" ("từ Huế sang Đà Nẵng" → Đà Nẵng) và mệnh đề có chữ "quê".
+   - *profession*: mệnh đề phải có cue "làm / nghề / là / sang". Nhận chức danh tiếng Anh (`… engineer/manager/developer…`) hoặc chức danh tiếng Việt đứng ngay sau cue.
+   - *favorite_drink / favorite_food / pet*: bắt theo mẫu "đồ uống yêu thích là …", "món ăn yêu thích là …", "nuôi một bé X tên Y".
+   - *response_style*: chỉ xét câu nói về cách trả lời ("trả lời", "giải thích", "style"...). Trong câu đó, map từ khóa về trait chuẩn: ngắn gọn, `N bullet`, có ví dụ thực tế/thực chiến, so sánh trade-off, có cấu trúc, rõ ý, có số liệu minh họa.
+   - *interests*: lấy phần sau "thích / quan tâm đến / đang học / ôn lại". Chỉ giữ mục có thuật ngữ viết hoa hoặc viết tắt (Python, AI, RAG, MLOps), bỏ đồ uống, bỏ phần sau "không thích".
+
+**Xử lý correction.** Trong một câu, mệnh đề khẳng định cuối cùng được lấy. Khi lưu (`merge_profile_facts`), field đơn được **ghi đè** nên giá trị mới thay giá trị cũ, và hồ sơ không giữ song song hai giá trị. Field danh sách (`interests`, `response_style`) được gộp và bỏ trùng. Mục được nhắc lại chuyển xuống cuối danh sách, và hồ sơ chỉ giữ 8 mục được nhắc gần nhất, để `User.md` không phình vô hạn.
+
+Kết quả kiểm tra trên các câu của đề:
+
+| Input | Fact trích ra |
+|---|---|
+| Mình không còn ở Đà Nẵng, giờ mình chuyển sang sống ở Huế. | `location=Huế` |
+| Hà Nội chỉ là nơi đi họp, mình không sống ở đó. | (không có) |
+| Product manager chỉ là câu đùa, nghề của mình vẫn là backend engineer. | `profession=backend engineer` |
+| Mình có sống ở Đà Nẵng không? | (không có, là câu hỏi) |
+| Mình không còn làm backend engineer nữa, giờ chuyển sang MLOps engineer. | `profession=MLOps engineer` |
+| Lúc đầu mình nói hiện ở Huế, nhưng thực ra từ tuần này mình đang làm việc ở Đà Nẵng… (stress) | `location=Đà Nẵng` |
+| Quê mình ở Huế nhưng mình đang sống ở Sài Gòn. *(ngoài dataset)* | `location=Sài Gòn` |
+| Mình không thích Java, mình thích Rust và Go. *(ngoài dataset)* | `interests=Rust; Go` |
+
+Sau khi đưa toàn bộ 101 lượt Standard qua extractor, hồ sơ có `name=DũngCT, location=Huế, profession=MLOps engineer, favorite_drink=cà phê sữa đá, favorite_food=mì Quảng, pet=corgi tên Bơ`, style có "ngắn gọn", interests có "Python" và "AI ứng dụng". Với Stress: `DũngCT Stress, Đà Nẵng, MLOps engineer`, style có "3 bullet".
+
+**Compact memory (`CompactMemoryManager`, `summarize_messages`).**
+
+- `append` thêm message vào thread (tạo state nếu chưa có). Compact chỉ khi **cả hai** điều kiện đúng: (1) còn message cũ ngoài phần recent (`len(messages) > keep_messages`), và (2) `estimate_tokens(summary) + Σ estimate_tokens(message)` vượt `threshold_tokens`. Counter chỉ tăng khi thực sự có lịch sử cũ được nén. `threshold_tokens` là ngưỡng kích hoạt, không phải trần. Nếu chỉ riêng phần recent đã vượt ngưỡng thì vẫn giữ nguyên phần đó.
+- Khi compact, các message cũ ngoài `keep_messages` tin gần nhất được chuyển vào summary, còn phần recent được giữ **chính xác**.
+- Summary có hai phần:
+  - `Facts:` là fact trích từ message user bằng cùng extractor với `User.md`, gộp qua mọi lần compact. Nhờ vậy tên nói ở đầu thread vẫn còn sau nhiều lần compact.
+  - `Earlier:` là gist (câu đầu, tối đa ~80 ký tự) của tối đa 6 message user gần nhất.
+- Ngân sách summary bằng khoảng ½ `threshold_tokens`. Khi vượt, gist cũ nhất bị bỏ trước, còn `Facts` luôn được giữ. Vì không chép nguyên văn lịch sử, summary ngắn hơn hẳn phần bị thay thế.
+- State lưu theo `thread_id`: mỗi thread có `messages`, `summary`, `compactions` riêng. `context()` trả bản sao, và thread chưa có lượt nào trả `{"messages": [], "summary": "", "compactions": 0}`.
+
+Thử nghiệm khám phá trên stress thread (16 lượt user, mỗi lượt kèm một câu trả lời ngắn, ngưỡng mặc định 600 / keep 4): **8 lần compact**, summary cuối còn **159 token**, trong khi tổng lượt user là **2322 token**. Summary vẫn giữ tên, nơi ở mới (Đà Nẵng), nghề và style. Đây là số đo bằng script thử nghiệm, chưa phải log benchmark chính thức của CP4.
+
+**Bằng chứng CP1.** `python lab/tools/test_lab.py lab/tests/autograder -m cp1 -q` cho kết quả `11 passed`. `python lab/tools/check_frozen.py` cho kết quả `FROZEN OK: 39/39 protected files match.` Log đầy đủ sẽ lưu ở `lab/results/pytest-core.txt` khi hoàn thành các checkpoint.
+
+### CP2 — Baseline
+
+[Điền sau khi hoàn thành `agent_baseline.py`.]
+
+### CP3 — Advanced
+
+[Điền sau khi hoàn thành `agent_advanced.py`: thứ tự trích fact → cập nhật hồ sơ → append → đo prompt → response → counter; tách user/thread.]
+
+## Hai bảng benchmark CP4
+
+[Dán bảng Standard và bảng Stress từ log chạy thật, mỗi bảng có Baseline/Advanced và đủ sáu chỉ số. Dẫn tới `lab/results/benchmark.txt`.]
+
+[Ghi công thức quality 0–5, cách chuẩn hóa recall, phạm vi cộng token/prompt/compact và cách bắt đầu suite với state sạch. Đối chiếu hai lần chạy.]
+
+## Phân tích và test CP5
+
+[Giải thích recall qua instance mới; tại sao Advanced có thể tốn token hơn ở hội thoại ngắn; compact thay đổi prompt load thế nào ở thread dài; memory growth, fact sai, summary mất thông tin và giới hạn so khớp chuỗi.]
+
+[Mô tả bốn test cá nhân và ca ngoài dataset; dẫn log core/student.]
+
+### Lỗi tìm được trong CP1 và cách sửa
+
+Test `cp1` đã pass ngay từ bản đầu, nhưng khi chạy extractor trên toàn bộ dataset thì phát hiện bốn lỗi mà test cố định không bắt được:
+
+1. **Chức danh dính từ đứng trước.** "giờ chuyển sang MLOps engineer" trích ra `sang MLOps engineer`, vì "sang" là từ ASCII nên regex tính nó vào chức danh. Sửa: bỏ các từ tiếng Việt không dấu ở đầu chức danh (`sang, cho, con, …`) và thêm `(?<!\w)` để regex không khớp từ giữa chữ "làm".
+2. **Bắt nhầm nghề.** "đây là phần sinh viên học được" bị lưu thành `profession=sinh viên học được`. Sửa: chức danh tiếng Việt phải đứng **ngay sau** cue "làm/là/sang/nghề", và chỉ "kỹ sư" / "nhân viên" được lấy thêm chuyên ngành phía sau.
+3. **Preference bị đẩy khỏi danh sách.** Phiên bản đầu giữ thứ tự xuất hiện lần đầu rồi cắt 8 mục mới nhất, nên "ngắn gọn", mục được nói sớm nhất nhưng nhắc lại nhiều lần, có thể bị loại. Sửa: mục được nhắc lại chuyển xuống cuối danh sách, theo kiểu LRU.
+4. **Phủ định chặn cả câu.** "Mình không thích Java, mình thích Rust và Go." trả về rỗng vì chỉ xét cue "thích" đầu tiên. Sửa: duyệt từng cue và kiểm tra phủ định riêng cho từng cue.
+
+Kiểm lại: chạy lại script thử trên dataset và các câu ngoài dataset (bảng ở phần CP1), sau đó chạy lại `-m cp1`, vẫn `11 passed`.
+
+### Giới hạn của CP1
+
+- Extractor là heuristic regex/từ khóa. Nó chỉ nhận địa danh có trong `KNOWN_LOCATIONS` và chức danh trong danh sách đã liệt kê. Interests chỉ nhận thuật ngữ viết hoa nên bỏ sót sở thích viết thường như "markdown" hay "lo-fi".
+- Cue "ở" khiến nơi làm việc cũng có thể bị coi là nơi ở ("làm kỹ sư cho công ty ở Hà Nội").
+- Style là tập trait đã chuẩn hóa. Hồ sơ chưa xử lý trường hợp người dùng bỏ một preference ("không cần bullet nữa").
+- Summary dạng gist câu đầu có thể mất chi tiết nằm giữa đoạn văn dài, ví dụ các con số trong tin tức của stress test.
+
+## Bonus và tự đánh giá
+
+[Nếu không làm bonus, ghi không thực hiện. Nếu có, ghi tính năng, đối chứng, lợi ích/rủi ro và log đã loại secret. Tự chấm C1–C10/100 và B1–B3/10 riêng; nêu phần còn thiếu.]
+
+## AI, tài liệu tham khảo và khó khăn
+
+- **Công cụ AI:** Claude Code (Anthropic) hỗ trợ đọc đề, phân tích yêu cầu autograder, gợi ý và viết code CP1 trong `memory_store.py`, chạy test/script thử trên dataset và soạn nháp báo cáo. Em đã đọc lại code, chạy test trong môi trường WSL của mình và tự kiểm tra từng quy tắc trích fact trên các câu của dataset và các câu ngoài dataset.
+- **Tài liệu:** `docs/contracts.md`, `docs/CHECKPOINTS.md`, `docs/RUBRIC.md`, helper `lab/src/vi_text.py`.
+- **Khó khăn:** phân biệt fact hiện tại với correction, câu đùa và nơi đi họp bằng heuristic mà không viết rule khớp đúng câu chữ của dataset; giữ summary ngắn mà không mất fact ở đầu thread khi compact nhiều lần.
